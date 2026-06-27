@@ -334,6 +334,169 @@ fn get_nft_account_and_position_by_owner(
     position_nft_accounts
 }
 
+/// 列出某个 owner 名下的 SPL Token / Token-2022 账户。
+/// 这个函数本质上是在回答几个很实际的问题：
+/// 1. 我这个钱包现在到底有哪些 token account？
+/// 2. 哪些是标准 ATA，哪些只是普通 token account？
+/// 3. 这批账户里有没有 WSOL / Token-2022 这类容易遗漏的账户？
+///
+/// 默认只保留标准 ATA。
+/// “我这个钱包对某个 mint 的标准接收账户到底建没建出来”。
+///
+/// 如果 only_associated = false，则把普通 token account 也一起列出来。
+/// 这个模式更适合做底层测试，比如：
+/// - 你故意用了 --not-ata
+/// - 你怀疑某个账户不是标准 ATA
+/// - 你想看同一钱包下是否有多个同 mint 的普通 token account
+fn list_wallet_token_accounts(
+    rpc_client: &RpcClient,
+    owner: &Pubkey,
+    only_associated: bool,
+) -> Result<()> {
+    #[derive(Debug, Clone)]
+    struct Row {
+        // token_account：实际链上的 token 账户地址，也就是你后面 mint-to / close / unwrap 常会直接拿来用的地址。
+        token_account: Pubkey,
+        // mint：这笔 token account 对应的是哪一枚币。
+        mint: Pubkey,
+        // token_program：是普通 SPL Token 还是 Token-2022。
+        token_program: Pubkey,
+        // amount_ui：把余额整理成更适合人眼看的字符串，不直接输出底层原始 amount。
+        amount_ui: String,
+        // is_native：当前账户是不是 native/WSOL 那类特殊 token account。
+        is_native: bool,
+        // is_associated：这个 token_account 是不是该 owner 对这枚 mint 的标准 ATA。
+        is_associated: bool,
+    }
+
+    let mut rows: Vec<Row> = Vec::new();
+
+    // 两套 token program 都扫一遍，避免只看到 SPL 或只看到 Token-2022 的一半结果。
+    // 你后面本地实验时很容易同时碰到：
+    // - 普通 SPL Token
+    // - Token-2022
+    // - WSOL(native mint)
+    // 如果这里只扫一套，输出会让人误以为“账户没创建出来”。
+    for token_program in [spl_token::id(), spl_token_2022::id()] {
+        let all_tokens = rpc_client.get_token_accounts_by_owner(
+            owner,
+            TokenAccountsFilter::ProgramId(token_program),
+        )?;
+
+        for keyed_account in all_tokens {
+            // 这里只处理 RPC 已经帮我们解析成 json 的 token account。
+            if let UiAccountData::Json(parsed_account) = keyed_account.account.data {
+                if parsed_account.program != "spl-token"
+                    && parsed_account.program != "spl-token-2022"
+                {
+                    continue;
+                }
+
+                if let Ok(TokenAccountType::Account(ui_token_account)) =
+                    serde_json::from_value(parsed_account.parsed)
+                {
+                    // 把 RPC 返回的字符串字段都还原成真正的 Pubkey，后面才能继续做 ATA 判断。
+                    let mint = Pubkey::from_str(&ui_token_account.mint)
+                        .map_err(|e| format_err!("invalid mint in account data: {}", e))?;
+                    let token_account = Pubkey::from_str(&keyed_account.pubkey)
+                        .map_err(|e| format_err!("invalid token account key: {}", e))?;
+                    let account_owner = Pubkey::from_str(&ui_token_account.owner)
+                        .map_err(|e| format_err!("invalid token account owner: {}", e))?;
+
+                    // 理论上 getTokenAccountsByOwner 已经是按 owner 查了，
+                    // 这里再做一层 owner 校验，主要是为了让逻辑更自解释，也防止后面换 RPC 返回形态时踩坑。
+                    if account_owner != *owner {
+                        continue;
+                    }
+
+                    // ui_amount_string 有时为空，这里统一兜底成更适合命令行直接看的格式。
+                    let amount_ui = if ui_token_account.token_amount.ui_amount_string.is_empty() {
+                        ui_token_account.token_amount.real_number_string_trimmed()
+                    } else {
+                        ui_token_account.token_amount.ui_amount_string.clone()
+                    };
+
+                    // 关键点：这里按 owner + mint + token_program 重新推一次“标准 ATA 应该长什么样”，
+                    // 然后拿实际 token_account 去比对。
+                    // 这样后面 --all 输出里就能告诉你：
+                    // - yes：这是标准 ATA
+                    // - no：这是普通 token account
+                    let expected_ata =
+                        spl_associated_token_account::get_associated_token_address_with_program_id(
+                            owner,
+                            &mint,
+                            &token_program,
+                        );
+                    let is_associated = token_account == expected_ata;
+
+                    rows.push(Row {
+                        token_account,
+                        mint,
+                        token_program,
+                        amount_ui,
+                        is_native: ui_token_account.is_native,
+                        is_associated,
+                    });
+                }
+            }
+        }
+    }
+
+    // 按 mint 排序，方便你查同一枚币时更快定位，不会每次输出顺序都飘。
+    rows.sort_by(|a, b| a.mint.to_string().cmp(&b.mint.to_string()));
+    if only_associated {
+        // 默认模式下只看标准 ATA，输出更贴近日常“确认接收账户是否已经准备好”的场景。
+        rows.retain(|r| r.is_associated);
+    }
+
+    println!("owner: {}", owner);
+    if rows.is_empty() {
+        println!("(no matching token accounts)");
+        return Ok(());
+    }
+
+    if only_associated {
+        // 默认模式下不用再额外显示 ata 列，因为这里保留下来的本来就都是 ATA。
+        println!(
+            "{:<45}  {:<45}  {:<6}  {:<10}  {}",
+            "token_account", "mint", "program", "amount", "native_sol"
+        );
+    } else {
+        // --all 模式下把 ata 列补出来，方便一眼区分：
+        // 这是标准 ATA，还是普通 token account。
+        println!(
+            "{:<45}  {:<45}  {:<6}  {:<10}  {:<6}  {}",
+            "token_account", "mint", "program", "amount", "ata", "native_sol"
+        );
+    }
+
+    for r in &rows {
+        // 稍微压缩一下 program 输出，不然表格太宽不利于终端阅读。
+        let prog = if r.token_program == spl_token::id() {
+            "SPL"
+        } else {
+            "2022"
+        };
+        // native = yes 时，基本就说明这是 WSOL/native token account 一类特殊账户。
+        let nat = if r.is_native { "yes" } else { "" };
+
+        if only_associated {
+            println!(
+                "{:<45}  {:<45}  {:<6}  {:<10}  {}",
+                r.token_account, r.mint, prog, r.amount_ui, nat
+            );
+        } else {
+            let ata = if r.is_associated { "yes" } else { "no" };
+            println!(
+                "{:<45}  {:<45}  {:<6}  {:<10}  {:<6}  {}",
+                r.token_account, r.mint, prog, r.amount_ui, ata, nat
+            );
+        }
+    }
+
+    Ok(())
+}
+
 #[derive(Debug, Parser)]
 pub struct Opts {
     #[clap(subcommand)]
@@ -347,17 +510,28 @@ pub enum CommandsName {
         authority: Option<Pubkey>,
         #[arg(short, long)]
         token_2022: bool,
-        #[arg(short, long)]
+        // 这些 enable_* 参数只保留 long。
+        // 原因：之前用了 #[arg(short, long)]，clap 会给多个 enable_* 自动分配相同的短参数 `-e`，
+        // debug 构建下会直接因为短参数冲突而 panic。
+        #[arg(long)]
         enable_freeze: bool,
-        #[arg(short, long)]
+        #[arg(long)]
         enable_close: bool,
-        #[arg(short, long)]
+        #[arg(long)]
         enable_non_transferable: bool,
-        #[arg(short, long)]
+        #[arg(long)]
         enable_permanent_delegate: bool,
+        // 下面这些可选能力也显式走 long。
+        // 原因：如果不显式标成 long，clap 会把它们当成位置参数；
+        // 其中 transfer_fee 还是一个多值参数，后面再跟别的位置参数时会继续触发解析歧义。
+        #[arg(long)]
         rate_bps: Option<i16>,
+        #[arg(long)]
         default_account_state: Option<String>,
+        // 这里固定要求两个值，分别对应 transfer_fee_basis_points / maximum_fee。
+        #[arg(long, num_args = 2)]
         transfer_fee: Option<Vec<u64>>,
+        #[arg(long)]
         confidential_transfer_auto_approve: Option<bool>,
     },
     NewToken {
@@ -402,6 +576,12 @@ pub enum CommandsName {
         mint1: Pubkey,
         #[arg(short, long, default_value_t = 0)]
         open_time: u64,
+    },
+    // admin 命令，直接设置 pool_state.status 整个字节。
+    // 这个命令适合你本地快速做“禁用 swap / 禁用加减仓 / 禁用领奖励”这类池状态测试。
+    UpdatePoolStatus {
+        pool_id: Pubkey,
+        status: u8,
     },
     InitReward {
         open_time: u64,
@@ -483,6 +663,22 @@ pub enum CommandsName {
     PToken {
         token: Pubkey,
     },
+    // 列出某个 owner 名下的 token account。
+    // 这个命令的定位不是“看链上所有细节”，而是给日常操作做一个快速盘点入口：
+    // - 我这个钱包有哪些标准 ATA
+    // - 某枚 mint 的接收账户是不是已经准备好
+    // - 当前钱包下面有没有额外的普通 token account
+    //
+    // 默认只看标准 ATA，这样最符合日常工作流。
+    // 如果加 --all，则会把普通 token account 也一起列出来，更适合做排错和底层测试。
+    ListAtas {
+        // 不传时默认查 client_config.ini 里的 payer，也就是你当前常用的工作钱包。
+        // 这样你平时直接跑 `./target/debug/client list-atas` 就能先看自己当前工作钱包。
+        owner: Option<Pubkey>,
+        // --all：把普通 token account 也列出来，而不只是标准 ATA。
+        #[arg(long)]
+        all: bool,
+    },
     POperation,
     PObservation,
     PConfig {
@@ -537,6 +733,15 @@ pub enum CommandsName {
     DecodeTxLog {
         tx_id: String,
     },
+    // 不发 RPC、不查链上账户，直接按 program + config_index + 两个 mint 推导池子相关 PDA。
+    // 很适合在建池前先确认：
+    // - pool_id 理论上应该是多少
+    // - tick_array_bitmap_extension 理论上应该是多少
+    PoolPda {
+        config_index: u16,
+        mint_a: Pubkey,
+        mint_b: Pubkey,
+    },
     GetSupportmintPda {
         mint: Pubkey,
     },
@@ -571,6 +776,42 @@ fn main() -> Result<()> {
             )
             .0;
             println!("{}", pda);
+        }
+        CommandsName::PoolPda {
+            config_index,
+            mint_a,
+            mint_b,
+        } => {
+            let mut m0 = mint_a;
+            let mut m1 = mint_b;
+            if m0 > m1 {
+                std::mem::swap(&mut m0, &mut m1);
+            }
+            let (amm_config_key, _) = Pubkey::find_program_address(
+                &[states::AMM_CONFIG_SEED.as_bytes(), &config_index.to_be_bytes()],
+                &pool_config.raydium_v3_program,
+            );
+            let (pool_id, pool_bump) = Pubkey::find_program_address(
+                &[
+                    states::POOL_SEED.as_bytes(),
+                    amm_config_key.to_bytes().as_ref(),
+                    m0.to_bytes().as_ref(),
+                    m1.to_bytes().as_ref(),
+                ],
+                &pool_config.raydium_v3_program,
+            );
+            let (bitmap_ext, _) = Pubkey::find_program_address(
+                &[
+                    POOL_TICK_ARRAY_BITMAP_SEED.as_bytes(),
+                    pool_id.to_bytes().as_ref(),
+                ],
+                &pool_config.raydium_v3_program,
+            );
+            // 二改：这个命令纯做 PDA 推导，不查链上状态，适合你建池前先把理论地址记下来。
+            println!("token_mint_0: {}  token_mint_1: {}  (sorted)", m0, m1);
+            println!("amm_config: {}", amm_config_key);
+            println!("pool_id: {}  (bump {})", pool_id, pool_bump);
+            println!("tick_array_bitmap: {}", bitmap_ext);
         }
         CommandsName::NewMint {
             authority,
@@ -650,6 +891,8 @@ fn main() -> Result<()> {
                 });
             }
 
+            // mint 这把 keypair 是命令执行时临时新生成的，所以如果不把 pubkey 打印出来，
+            // 后面 new-token / mint-to / create-pool 很难继续接着操作。
             let mint = Keypair::new();
             let create_and_init_instr = create_and_init_mint_instr(
                 &pool_config.clone(),
@@ -670,7 +913,10 @@ fn main() -> Result<()> {
                 recent_hash,
             );
             let signature = send_txn(&rpc_client, &txn, true)?;
-            println!("{}", signature);
+            // 除了交易签名，也打印后续最常要复用的 mint 地址。
+            // 工作流上，signature 更适合查链上交易；mint 地址才是下一步真正马上要继续使用的输入。
+            println!("signature: {}", signature);
+            println!("mint: {}", mint.pubkey());
         }
         CommandsName::NewToken {
             mint,
@@ -679,7 +925,21 @@ fn main() -> Result<()> {
         } => {
             let mut signers = vec![&payer];
             let auxiliary_token_keypair = Keypair::new();
+            // 先把最终会创建出来的 token account 地址算出来，便于交易成功后直接打印。
+            // - not_ata = false：打印的是标准 ATA
+            // - not_ata = true：打印的是辅助 token account
+            let token_account = if not_ata {
+                auxiliary_token_keypair.pubkey()
+            } else {
+                let mint_account = rpc_client.get_account(&mint)?;
+                spl_associated_token_account::get_associated_token_address_with_program_id(
+                    &authority,
+                    &mint,
+                    &mint_account.owner,
+                )
+            };
             let create_ata_instr = if not_ata {
+                // not_ata 模式下会新建一个普通 token account，而不是标准 ATA。
                 signers.push(&auxiliary_token_keypair);
                 create_and_init_auxiliary_token(
                     &pool_config.clone(),
@@ -688,6 +948,7 @@ fn main() -> Result<()> {
                     &authority,
                 )?
             } else {
+                // 默认模式走 ATA，后面大部分 mint-to / 池子测试流程都更顺手。
                 let mint_account = rpc_client.get_account(&mint)?;
                 create_ata_token_account_instr(
                     &pool_config.clone(),
@@ -705,7 +966,10 @@ fn main() -> Result<()> {
                 recent_hash,
             );
             let signature = send_txn(&rpc_client, &txn, true)?;
-            println!("{}", signature);
+            // 打印 token account，方便下一步直接 mint-to 或作为池子输入账户使用。
+            // 如果这里不打印，后面就得自己再反推 ATA/辅助账户地址，操作链路会断。
+            println!("signature: {}", signature);
+            println!("token_account: {}", token_account);
         }
         CommandsName::MintTo {
             mint,
@@ -734,6 +998,10 @@ fn main() -> Result<()> {
             println!("{}", signature);
         }
         CommandsName::WrapSol { amount } => {
+            // 把 WSOL 相关的固定/推导地址提前算出来，交易成功后直接打印给后续步骤使用。
+            // wsol_mint 是 Solana 生态约定的 native mint，wsol_ata 是当前 payer 对应的标准 ATA。
+            let wsol_mint = Pubkey::from_str("So11111111111111111111111111111111111111112")?;
+            let wsol_ata = get_associated_token_address(&payer.pubkey(), &wsol_mint);
             let wrap_sol_instr = wrap_sol_instr(&pool_config, amount)?;
             // send
             let signers = vec![&payer];
@@ -745,7 +1013,11 @@ fn main() -> Result<()> {
                 recent_hash,
             );
             let signature = send_txn(&rpc_client, &txn, true)?;
-            println!("{}", signature);
+            // 打印 WSOL 相关地址，方便后续直接拿去做 unwrap 或池子交互。
+            // 对工作流来说，wsol_ata 往往比交易签名更常复用，比如后面 close account / 池子输入资产时。
+            println!("signature: {}", signature);
+            println!("wsol_mint: {}", wsol_mint);
+            println!("wsol_ata: {}", wsol_ata);
         }
         CommandsName::UnWrapSol { wrap_sol_account } => {
             let unwrap_sol_instr =
@@ -898,6 +1170,22 @@ fn main() -> Result<()> {
                 ],
                 &pool_config.raydium_v3_program,
             );
+            let (pool_id, pool_bump) = Pubkey::find_program_address(
+                &[
+                    states::POOL_SEED.as_bytes(),
+                    amm_config_key.to_bytes().as_ref(),
+                    mint0.to_bytes().as_ref(),
+                    mint1.to_bytes().as_ref(),
+                ],
+                &pool_config.raydium_v3_program,
+            );
+            let (bitmap_ext, _) = Pubkey::find_program_address(
+                &[
+                    POOL_TICK_ARRAY_BITMAP_SEED.as_bytes(),
+                    pool_id.to_bytes().as_ref(),
+                ],
+                &pool_config.raydium_v3_program,
+            );
             let tick = tick_math::get_tick_at_sqrt_price(sqrt_price_x64).unwrap();
             println!(
                 "tick:{}, price:{}, sqrt_price_x64:{}, amm_config_key:{}",
@@ -911,7 +1199,6 @@ fn main() -> Result<()> {
                 mint1,
                 mint0_owner,
                 mint1_owner,
-                pool_config.tickarray_bitmap_extension.unwrap(),
                 sqrt_price_x64,
                 open_time,
             )?;
@@ -926,7 +1213,64 @@ fn main() -> Result<()> {
                 recent_hash,
             );
             let signature = send_txn(&rpc_client, &txn, true)?;
-            println!("{}", signature);
+            let pool_state: states::PoolState = program.account(pool_id)?;
+            // Copy packed fields into locals before printing to avoid unaligned references.
+            let tick_current = pool_state.tick_current;
+            let ps_sqrt = pool_state.sqrt_price_x64;
+            let liquidity = pool_state.liquidity;
+            let tick_spacing = pool_state.tick_spacing;
+            let open_time = pool_state.open_time;
+            let status = pool_state.status;
+            let amm_config_pk = pool_state.amm_config;
+            let token_mint_0 = pool_state.token_mint_0;
+            let token_mint_1 = pool_state.token_mint_1;
+            let mint_decimals_0 = pool_state.mint_decimals_0;
+            let mint_decimals_1 = pool_state.mint_decimals_1;
+            let token_vault_0 = pool_state.token_vault_0;
+            let token_vault_1 = pool_state.token_vault_1;
+            let observation_key = pool_state.observation_key;
+            let protocol_fees_token_0 = pool_state.protocol_fees_token_0;
+            let protocol_fees_token_1 = pool_state.protocol_fees_token_1;
+            let raw_onezero_ratio = instructions::utils::tick_to_price(tick_current);
+            // create-pool 成功后直接把关键 PDA 和运行时字段打出来，方便你后面继续配 reward / client_config / 调试池状态。
+            println!("signature: {}", signature);
+            println!("pool_id: {}  (bump {})", pool_id, pool_bump);
+            println!("tick_array_bitmap: {}", bitmap_ext);
+            println!("tick_current: {}", tick_current);
+            println!(
+                "sqrt_price_x64: {}  (raw token1/token0 ratio ~ {:.12})",
+                ps_sqrt, raw_onezero_ratio
+            );
+            println!("liquidity: {}", liquidity);
+            println!("tick_spacing: {}", tick_spacing);
+            println!("open_time: {}  status: {}", open_time, status);
+            println!("amm_config: {}", amm_config_pk);
+            println!(
+                "token_mint_0: {}  token_mint_1: {}  (decimals {} / {})",
+                token_mint_0, token_mint_1, mint_decimals_0, mint_decimals_1
+            );
+            println!("token_vault_0: {}  token_vault_1: {}", token_vault_0, token_vault_1);
+            println!("observation: {}", observation_key);
+            println!(
+                "protocol_fees: token0={}  token1={}",
+                protocol_fees_token_0, protocol_fees_token_1
+            );
+        }
+        CommandsName::UpdatePoolStatus { pool_id, status } => {
+            let ix = update_pool_status_instr(&pool_config.clone(), pool_id, status)?;
+            let signers = vec![&admin];
+            let recent_hash = rpc_client.get_latest_blockhash()?;
+            let txn = Transaction::new_signed_with_payer(
+                &ix,
+                Some(&admin.pubkey()),
+                &signers,
+                recent_hash,
+            );
+            let signature = send_txn(&rpc_client, &txn, true)?;
+            // 把 pool_id / status 一起打出来，后面你翻终端日志时不用再自己猜这笔签名改的是哪个池子。
+            println!("signature: {}", signature);
+            println!("pool_id: {}", pool_id);
+            println!("status: {}", status);
         }
         CommandsName::InitReward {
             open_time,
@@ -2020,6 +2364,12 @@ fn main() -> Result<()> {
             println!("token_state:{:?}", token_state);
             let extensions = get_account_extensions(&token_state);
             println!("token_extensions:{:#?}", extensions);
+        }
+        CommandsName::ListAtas { owner, all } => {
+            // 默认直接查当前 payer 钱包，方便你平时本地 workflow 里快速确认
+            // “我这个工作钱包现在都有哪些标准 ATA / token account”。
+            let who = owner.unwrap_or_else(|| payer.pubkey());
+            list_wallet_token_accounts(&rpc_client, &who, !all)?;
         }
         CommandsName::POperation => {
             let (operation_account_key, __bump) =

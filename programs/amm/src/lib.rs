@@ -21,25 +21,25 @@ solana_security_txt::security_txt! {
     auditors: "https://github.com/raydium-io/raydium-docs/blob/master/audit/OtterSec%20Q3%202022/Raydium%20concentrated%20liquidity%20(CLMM)%20program.pdf"
 }
 
-#[cfg(feature = "devnet")]
-declare_id!("DRayAUgENGQBKVaX8owNhgzkEDyoHTGVEGHVJT1E9pfH");
-#[cfg(not(feature = "devnet"))]
-declare_id!("CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK");
+#[cfg(feature = "devnet")]              //开发网声明的合约id
+declare_id!("5J5y6oJA4m6WQ8riUpK9bnB36HQu6oaeYS1T98atfvMG");
+#[cfg(not(feature = "devnet"))]         //非开发网（本地网，主网）声明的合约id
+declare_id!("5J5y6oJA4m6WQ8riUpK9bnB36HQu6oaeYS1T98atfvMG");
 
 pub mod admin {
     use super::{pubkey, Pubkey};
-    #[cfg(feature = "devnet")]
-    pub const ID: Pubkey = pubkey!("DRayqG9RXYi8WHgWEmRQGrUWRWbhjYWYkCRJDd6JBBak");
-    #[cfg(not(feature = "devnet"))]
-    pub const ID: Pubkey = pubkey!("GThUX1Atko4tqhN2NaiTazWSeFWMuiUvfFnyJyUghFMJ");
+    #[cfg(feature = "devnet")]          //跑开发网的配置
+    pub const ID: Pubkey = pubkey!("GYYX3x61NHfZfD4dYKaTLDqwZFjPKJeNFGWzuAW4RFbv");
+    #[cfg(not(feature = "devnet"))]     //跑非开发网的配置（eg：本地网，主网）
+    pub const ID: Pubkey = pubkey!("GYYX3x61NHfZfD4dYKaTLDqwZFjPKJeNFGWzuAW4RFbv");
 }
 
 pub mod limit_order_admin {
     use super::{pubkey, Pubkey};
-    #[cfg(feature = "devnet")]
-    pub const ID: Pubkey = pubkey!("DRaypkxM96mjYYnqMmuYjsSL3stHxLf1CvYuTcqxUaav");
-    #[cfg(not(feature = "devnet"))]
-    pub const ID: Pubkey = pubkey!("Ray8HHtixhL9zvnokMyELCVGp622PDPJj96zcVC9RWp");
+    #[cfg(feature = "devnet")]           //跑开发网的配置
+    pub const ID: Pubkey = pubkey!("GYYX3x61NHfZfD4dYKaTLDqwZFjPKJeNFGWzuAW4RFbv");
+    #[cfg(not(feature = "devnet"))]      //跑非开发网的配置（eg：本地网，主网）
+    pub const ID: Pubkey = pubkey!("GYYX3x61NHfZfD4dYKaTLDqwZFjPKJeNFGWzuAW4RFbv");
 }
 
 #[program]
